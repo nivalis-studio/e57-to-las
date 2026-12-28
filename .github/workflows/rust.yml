@@ -18,16 +18,15 @@ jobs:
       - name: Fetch test fixture
         run: git lfs pull --include "examples/bunnyDouble.e57"
       - uses: Swatinem/rust-cache@v2
+      # The commands are the check:* tasks of mise.toml.
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
       - name: Check formatting
-        run: cargo fmt --check
+        run: mise run check:fmt
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: mise run check:clippy
       - name: Library without the cli feature
-        run: |
-          cargo clippy --no-default-features --lib -- -D warnings
-          if cargo tree --no-default-features -e normal --prefix none | grep -q '^clap '; then
-            echo "clap must not be compiled into the library without default features" >&2
-            exit 1
-          fi
+        run: mise run check:lib
       - name: Run tests
-        run: cargo test --verbose
+        run: mise run check:test
+      - name: Advisories
+        run: mise run check:deny

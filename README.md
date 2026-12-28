@@ -90,6 +90,8 @@ e57-to-las = { version = "0.9.0", default-features = false }
 
 If you'd like to contribute to the development of this tool, please create an issue or pull request on our GitHub repository. All contributions are welcome!
 
+Run `mise run check` before opening a pull request: it runs the same checks as CI, with the tools pinned in [`mise.toml`](mise.toml).
+
 ## Dependencies
 
 Here are some of the main dependencies used:

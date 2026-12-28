@@ -1,0 +1,33 @@
+# Rust comes from rustup, not from mise.
+
+[tools]
+# CI installs these too (.github/workflows/rust.yml)
+cargo-deny = "0.22.3"
+git-cliff = "2.14.2"
+
+[tasks.check]
+description = "Everything CI checks"
+depends = ["check:*"]
+
+[tasks."check:fmt"]
+run = "cargo fmt --check"
+
+[tasks."check:clippy"]
+run = "cargo clippy --all-targets -- -D warnings"
+
+[tasks."check:lib"]
+description = "The library without the cli feature, which must not pull in clap"
+run = '''
+cargo clippy --no-default-features --lib -- -D warnings || exit 1
+if cargo tree --no-default-features -e normal --prefix none | grep -q '^clap '; then
+  echo "clap must not be compiled into the library without default features" >&2
+  exit 1
+fi
+'''
+
+[tasks."check:test"]
+run = "cargo test"
+
+[tasks."check:deny"]
+# Advisories only: the licence and ban checks need a deny.toml
+run = "cargo deny check advisories"
