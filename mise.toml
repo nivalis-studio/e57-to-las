@@ -2,8 +2,10 @@
 
 [tools]
 # CI installs these too (.github/workflows/rust.yml)
+actionlint = "1.7.12"
 cargo-deny = "0.22.3"
 git-cliff = "2.14.2"
+zizmor = "1.33.1"
 
 [tasks.check]
 description = "Everything CI checks"
@@ -32,3 +34,7 @@ run = "cargo test"
 [tasks."check:deny"]
 # Advisories only: the licence and ban checks need a deny.toml
 run = "cargo deny check advisories"
+
+[tasks."check:workflows"]
+# Offline, so the result does not depend on a GitHub token
+run = ["actionlint", "zizmor --offline .github/workflows"]
