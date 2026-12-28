@@ -1,6 +1,7 @@
 //! Runs in its own process, because rayon's global pool is process-wide.
 
-#![allow(clippy::expect_used)]
+// `build_global` is how the test sees whether the global pool is still free.
+#![allow(clippy::expect_used, clippy::disallowed_methods)]
 
 use std::path::Path;
 

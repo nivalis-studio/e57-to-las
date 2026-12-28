@@ -1,0 +1,5 @@
+disallowed-methods = [
+  { path = "std::thread::spawn", reason = "panics if the system refuses a thread; use std::thread::Builder" },
+  { path = "std::thread::Scope::spawn", reason = "panics if the system refuses a thread; use std::thread::Builder::spawn_scoped" },
+  { path = "rayon::ThreadPoolBuilder::build_global", reason = "the global pool belongs to the program that uses this library; build a local pool" },
+]
