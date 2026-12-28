@@ -19,7 +19,8 @@ run = "cargo clippy --all-targets -- -D warnings"
 description = "The library without the cli feature, which must not pull in clap"
 run = '''
 cargo clippy --no-default-features --lib -- -D warnings || exit 1
-if cargo tree --no-default-features -e normal --prefix none | grep -q '^clap '; then
+tree=$(cargo tree --no-default-features -e normal --prefix none) || exit 1
+if printf '%s\n' "$tree" | grep -q '^clap '; then
   echo "clap must not be compiled into the library without default features" >&2
   exit 1
 fi
