@@ -2,10 +2,6 @@ use std::str::FromStr;
 
 use crate::{Error, Result};
 
-const ALLOWED_VERSIONS: [(u8, u8); 5] = [(1, 0), (1, 1), (1, 2), (1, 3), (1, 4)];
-const MIN_VERSION: (u8, u8) = ALLOWED_VERSIONS[0];
-const MAX_VERSION: (u8, u8) = ALLOWED_VERSIONS[ALLOWED_VERSIONS.len() - 1];
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LasVersion {
     major: u8,
@@ -13,12 +9,15 @@ pub struct LasVersion {
 }
 
 impl LasVersion {
+    const MIN: Self = Self { major: 1, minor: 0 };
+    const MAX: Self = Self { major: 1, minor: 4 };
+
     pub fn new(major: u8, minor: u8) -> Result<Self> {
-        if !ALLOWED_VERSIONS.contains(&(major, minor)) {
+        if major != Self::MAX.major || minor > Self::MAX.minor {
             return Err(Error::InvalidLasVersion(format!(
                 "must be between {} and {}",
-                format_version(MIN_VERSION),
-                format_version(MAX_VERSION),
+                Self::MIN,
+                Self::MAX,
             )));
         }
 
@@ -34,7 +33,7 @@ impl LasVersion {
 impl Default for LasVersion {
     /// LAS 1.4, the version the command-line tool writes unless told otherwise.
     fn default() -> Self {
-        LasVersion { major: 1, minor: 4 }
+        Self::MAX
     }
 }
 
@@ -82,10 +81,6 @@ impl From<&LasVersion> for las::Version {
             minor: value.minor,
         }
     }
-}
-
-fn format_version((major, minor): (u8, u8)) -> String {
-    format!("{}.{}", major, minor)
 }
 
 #[cfg(test)]

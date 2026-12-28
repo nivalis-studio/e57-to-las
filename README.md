@@ -39,7 +39,7 @@ e57-to-las --path scan.e57 --output out/ --stations --las-version 1.2
 
 - `-p, --path <PATH>`: The path to the input E57 file.
 - `-o, --output <OUTPUT>`: The output directory for the converted LAS files (default: `./`).
-- `-T, --threads <THREADS>`: Number of threads for parallel processing (default: 0 = max possible).
+- `-T, --threads <THREADS>`: Number of threads that decode point clouds (default: 0 = max possible). Each LAS file being written uses one more.
 - `-S, --stations`: Write each point cloud (station) to its own LAS file and generate `stations.json`. Off by default.
 - `-L, --las-version <LAS_VERSION>`: Version of LAS format used for the output files, from `1.0` to `1.4` (default: `1.4`). LAS 1.0 and 1.1 cannot store colors: converting a colored scan with these versions fails with an error, so use `1.2` or newer.
 - `-h, --help`: Print help.
@@ -62,7 +62,7 @@ cargo add e57-to-las
 
 You can then use it in your code as follows:
 
-```rust
+```rust,no_run
 use e57_to_las::{LasVersion, Options, convert};
 
 fn main() -> e57_to_las::Result<()> {
@@ -82,8 +82,8 @@ fn main() -> e57_to_las::Result<()> {
 
 The `cli` feature (on by default) builds the `e57-to-las` binary and pulls in `clap`. Disable default features to depend on the library without it:
 
-```toml
-e57-to-las = { version = "0.9.0", default-features = false }
+```bash
+cargo add e57-to-las --no-default-features
 ```
 
 ## Contribution

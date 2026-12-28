@@ -18,15 +18,6 @@ jobs:
       - name: Fetch test fixture
         run: git lfs pull --include "examples/bunnyDouble.e57"
       - uses: Swatinem/rust-cache@v2
-      # The commands are the check:* tasks of mise.toml.
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
-      - name: Check formatting
-        run: mise run check:fmt
-      - name: Clippy
-        run: mise run check:clippy
-      - name: Library without the cli feature
-        run: mise run check:lib
-      - name: Run tests
-        run: mise run check:test
-      - name: Advisories
-        run: mise run check:deny
+      - name: Check
+        run: mise run check

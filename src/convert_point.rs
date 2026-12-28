@@ -1,18 +1,9 @@
 use e57::CartesianCoordinate;
 
-/// Converts an e57::Point to an optional las::Point.
+/// Converts an E57 point to a LAS point, with its color and intensity if it has them.
 ///
-/// This function takes an e57 point, extracts the Cartesian coordinates and optional color and intensity
-/// attributes, and constructs a corresponding las point.
-///
-/// # Parameters
-/// - `point`: The e57 point that needs to be converted.
-///
-/// # Returns
-/// - `Option<las::Point>`: An optional las point. The function returns `None` if the Cartesian coordinates
-///   are not valid, or if `x`, `y` or `z` is not finite (`NaN` or ±infinity). Otherwise, it returns a
-///   `Some(las::Point)` containing the converted point.
-///
+/// Returns `None` if the Cartesian coordinates are not valid, or if one of them is
+/// not finite (`NaN` or ±infinity).
 pub fn convert_point(point: e57::Point) -> Option<las::Point> {
     let mut las_point = las::Point::default();
 

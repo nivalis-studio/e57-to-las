@@ -1,293 +1,242 @@
 use std::ops::ControlFlow;
-use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-
-use crate::get_las_writer::{PointBounds, get_las_writer};
-use crate::staged_las::{LasWriter, StagedLas};
-use crate::utils::{ensure_parent_dir, las_file_path};
-use crate::{Error, LasVersion, Result, convert_point::convert_point};
 
 use anyhow::Context;
 use e57::{E57Reader, PointCloud};
 use rayon::prelude::*;
 
-/// What one LAS file received: points written, points skipped for invalid
-/// coordinates, and whether the two-pass fallback chose a scale coarser than
-/// 1 mm.
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct PointCounts {
-    pub(crate) written: u64,
-    pub(crate) skipped: u64,
+use crate::convert_point::convert_point;
+use crate::las_file::{LasFile, las_header};
+use crate::las_transform::PointBounds;
+use crate::{Error, LasVersion, Result};
+
+/// Points per batch sent from a decoder to the writer.
+pub(crate) const BATCH_SIZE: usize = 4096;
+/// Batches the channel holds before decoders block.
+///
+/// Worst-case points in memory per LAS file: `(CHANNEL_CAPACITY + threads + 1) ×
+/// BATCH_SIZE × size_of::<las::Point>()`: the queued batches, one being filled
+/// per decoder thread and one being written.
+pub(crate) const CHANNEL_CAPACITY: usize = 16;
+
+/// One LAS file to write, and the point clouds its points come from.
+pub(crate) struct LasJob<'a> {
+    input: &'a Path,
+    pointclouds: &'a [PointCloud],
+    /// Names the LAS file, and is the index in the E57 file of the first cloud.
+    index: usize,
+    path: PathBuf,
+    header: las::Builder,
+}
+
+/// What a [`LasJob`] wrote.
+pub(crate) struct LasOutput {
+    pub(crate) path: PathBuf,
+    pub(crate) points_written: u64,
+    pub(crate) points_skipped: u64,
     pub(crate) coarse_scale: bool,
 }
 
-/// What a LAS writer needs to know about a single E57 point cloud before the
-/// first point is written.
-struct CloudStats {
-    bounds: PointBounds,
-    has_color: bool,
-    skipped_points: usize,
-}
-
-/// Opens its own `E57Reader` on `input_path` and calls `on_point` for every
-/// point [`convert_point`] accepts.
-///
-/// Returns how many points were skipped because of invalid coordinates, and
-/// whether any source point carried color. Skipped points count for color too:
-/// [`scan_pointcloud`] uses that flag to choose the LAS point format, and a
-/// cloud can hold a colored point whose coordinates are invalid.
-///
-/// `on_point` returns [`ControlFlow::Break`] to stop before the next point. The
-/// skipped count then covers only the points read so far.
-fn for_each_las_point(
-    input_path: &Path,
-    pointcloud: &PointCloud,
-    mut on_point: impl FnMut(las::Point) -> anyhow::Result<ControlFlow<()>>,
-) -> anyhow::Result<(usize, bool)> {
-    let mut e57_reader = E57Reader::from_file(input_path).context("Failed to open e57 file: ")?;
-
-    let pointcloud_reader = e57_reader
-        .pointcloud_simple(pointcloud)
-        .context("Unable to get point cloud iterator: ")?;
-
-    let mut skipped_points = 0;
-    let mut has_color = false;
-    for p in pointcloud_reader {
-        let point = p.context("Could not read point: ")?;
-        if point.color.is_some() {
-            has_color = true;
+impl<'a> LasJob<'a> {
+    /// Prepares `<output_dir>/las/<index>.las`. Nothing is written yet.
+    ///
+    /// Fails if `las_version` cannot store point colors but a cloud declares color.
+    pub(crate) fn new(
+        input: &'a Path,
+        output_dir: &Path,
+        index: usize,
+        pointclouds: &'a [PointCloud],
+        guid: Option<&str>,
+        las_version: LasVersion,
+    ) -> Result<Self> {
+        let has_color = pointclouds.iter().any(PointCloud::has_color);
+        if has_color && !las_version.supports_color() {
+            return Err(Error::ColorUnsupported {
+                version: las_version,
+            });
         }
+        Ok(Self {
+            input,
+            pointclouds,
+            index,
+            path: output_dir.join("las").join(format!("{index}.las")),
+            header: las_header(guid, has_color, las_version),
+        })
+    }
 
-        let Some(las_point) = convert_point(point) else {
-            skipped_points += 1;
-            continue;
-        };
-        if on_point(las_point)?.is_break() {
-            break;
+    /// The job that writes one cloud, `index` in the E57 file, to its own LAS file.
+    pub(crate) fn station(
+        input: &'a Path,
+        output_dir: &Path,
+        index: usize,
+        pointcloud: &'a PointCloud,
+        las_version: LasVersion,
+    ) -> Result<Self> {
+        Self::new(
+            input,
+            output_dir,
+            index,
+            std::slice::from_ref(pointcloud),
+            pointcloud.guid.as_deref(),
+            las_version,
+        )
+    }
+
+    /// Writes the LAS file.
+    ///
+    /// The clouds are decoded once if every point fits around the first one at
+    /// 1 mm. Otherwise they are scanned for their bounds, then decoded again.
+    pub(crate) fn run(self) -> anyhow::Result<LasOutput> {
+        if let Some(output) = self.write(None)? {
+            return Ok(output);
         }
+        let bounds = self.scan_bounds()?;
+        self.write(Some(bounds))?
+            .context("A point lies outside the bounds of its own file")
     }
 
-    Ok((skipped_points, has_color))
-}
+    /// Decodes the clouds in parallel on the current rayon pool and streams their
+    /// points to a writer thread. Points of different clouds may be interleaved.
+    ///
+    /// Returns `None`, leaving no file behind, if a point does not fit in the
+    /// transform chosen from `bounds` (see [`LasFile::new`]).
+    fn write(&self, bounds: Option<PointBounds>) -> anyhow::Result<Option<LasOutput>> {
+        let mut file = LasFile::new(self.path.clone(), self.header.clone(), bounds);
 
-/// Pass 1: scans a single point cloud without keeping its points.
-///
-/// Opens its own `E57Reader` on `input_path` so that callers can safely invoke it
-/// from parallel workers. Tracks the per-axis bounds of the converted points
-/// (used to derive the LAS offset and scale), whether any point carries color,
-/// and how many points were skipped because of invalid coordinates.
-fn scan_pointcloud(input_path: &Path, pointcloud: &PointCloud) -> anyhow::Result<CloudStats> {
-    let mut bounds = PointBounds::default();
-    let (skipped_points, has_color) = for_each_las_point(input_path, pointcloud, |las_point| {
-        bounds.update(&las_point);
-        Ok(ControlFlow::Continue(()))
-    })?;
-
-    Ok(CloudStats {
-        bounds,
-        has_color,
-        skipped_points,
-    })
-}
-
-/// Pass 2: re-reads a single point cloud and streams its points to `writer`.
-///
-/// Points rejected by `convert_point` are skipped; [`scan_pointcloud`] applies
-/// the same rule, so they were already counted there.
-fn write_pointcloud(
-    input_path: &Path,
-    pointcloud: &PointCloud,
-    writer: &mut LasWriter,
-    has_color: bool,
-) -> anyhow::Result<()> {
-    for_each_las_point(input_path, pointcloud, |mut las_point| {
-        backfill_color(&mut las_point, has_color);
-        writer.write_point(las_point).context("Unable to write: ")?;
-        Ok(ControlFlow::Continue(()))
-    })?;
-
-    Ok(())
-}
-
-/// Opens `staged`'s writer on the first point, with bounds holding only that
-/// point, then writes `las_point` if it fits that writer's transform.
-///
-/// Returns `Ok(false)` when the point lies too far from the offset to fit in an
-/// i32 at the writer's scale (more than ~2,147 km). The caller then discards
-/// `staged` and retries with two passes.
-fn write_if_point_fits(
-    staged: &mut StagedLas,
-    mut las_point: las::Point,
-    has_color: bool,
-    create_writer: &mut impl FnMut(PointBounds) -> anyhow::Result<LasWriter>,
-) -> anyhow::Result<bool> {
-    if !staged.has_writer() {
-        let mut bounds = PointBounds::default();
-        bounds.update(&las_point);
-        staged.insert_writer(create_writer(bounds)?)?;
-    }
-    let writer = staged.writer_mut()?;
-
-    let t = writer.header().transforms();
-    let fits = t.x.inverse(las_point.x).is_ok()
-        && t.y.inverse(las_point.y).is_ok()
-        && t.z.inverse(las_point.z).is_ok();
-    if !fits {
-        return Ok(false);
-    }
-
-    backfill_color(&mut las_point, has_color);
-    writer.write_point(las_point).context("Unable to write: ")?;
-    Ok(true)
-}
-
-/// One pass: decodes `pointcloud` once and streams its valid points to `staged`.
-///
-/// The writer is created at the first valid point, with bounds holding only
-/// that point: the LAS offset is that point rounded to meters and the scale is
-/// 0.001. Every point is then checked against the writer's own transform.
-///
-/// Returns the number of points skipped because of invalid coordinates, or
-/// `None` if a point lies too far from the offset to fit in i32 at that scale
-/// (more than ~2,147 km). The caller closes and discards `staged`, then redoes
-/// the conversion with the two-pass functions.
-fn stream_pointcloud(
-    input_path: &Path,
-    pointcloud: &PointCloud,
-    staged: &mut StagedLas,
-    has_color: bool,
-    create_writer: &mut impl FnMut(PointBounds) -> anyhow::Result<LasWriter>,
-) -> anyhow::Result<Option<usize>> {
-    let mut fits = true;
-    let (skipped_points, _) = for_each_las_point(input_path, pointcloud, |las_point| {
-        if !write_if_point_fits(staged, las_point, has_color, create_writer)? {
-            fits = false;
-            return Ok(ControlFlow::Break(()));
-        }
-        Ok(ControlFlow::Continue(()))
-    })?;
-
-    if !fits {
-        return Ok(None);
-    }
-    Ok(Some(skipped_points))
-}
-
-/// Points per batch sent from a decoder to the merged writer.
-pub(crate) const BATCH_SIZE: usize = 4096;
-/// Batches the merged channel holds before decoders block.
-///
-/// Worst-case points in memory: `(CHANNEL_CAPACITY + threads + 1) × BATCH_SIZE ×
-/// size_of::<las::Point>()`: the queued batches, one being filled per decoder
-/// thread and one being written.
-const CHANNEL_CAPACITY: usize = 16;
-
-/// Decoder side of [`convert_pointclouds`]: decodes `pointcloud` once and sends
-/// its valid points to the writer in batches of [`BATCH_SIZE`].
-///
-/// Stops quietly if the writer hung up (overflow or write error); the writer
-/// reports why. Returns how many points were skipped for invalid coordinates.
-fn send_pointcloud(
-    input_path: &Path,
-    pointcloud: &PointCloud,
-    sender: &SyncSender<Vec<las::Point>>,
-) -> anyhow::Result<u64> {
-    let mut batch = Vec::with_capacity(BATCH_SIZE);
-    let (skipped_points, _) = for_each_las_point(input_path, pointcloud, |las_point| {
-        batch.push(las_point);
-        if batch.len() == BATCH_SIZE {
-            let full = std::mem::replace(&mut batch, Vec::with_capacity(BATCH_SIZE));
-            if sender.send(full).is_err() {
-                return Ok(ControlFlow::Break(()));
-            }
-        }
-        Ok(ControlFlow::Continue(()))
-    })?;
-    // After a failed send `batch` is empty, so this only sends the last
-    // partial batch. A writer that hung up reports the failure itself.
-    if !batch.is_empty() {
-        let _ = sender.send(batch);
-    }
-    Ok(skipped_points as u64)
-}
-
-/// Writer side of [`convert_pointclouds`]: writes every received point until all
-/// senders are dropped.
-///
-/// The writer is created at the first point received, with bounds holding only
-/// that point (offset = that point rounded to meters, scale 0.001), and every
-/// point is checked against its transform. Returns `Ok(false)` if a point does
-/// not fit (more than ~2,147 km away). Dropping `receiver` stops the decoders.
-/// The caller then closes `staged` and either publishes it or deletes it.
-/// With no point at all, opens an empty file and leaves it for the caller.
-fn write_batches(
-    receiver: Receiver<Vec<las::Point>>,
-    has_color: bool,
-    staged: &mut StagedLas,
-    mut create_writer: impl FnMut(PointBounds) -> anyhow::Result<LasWriter>,
-) -> anyhow::Result<bool> {
-    for batch in receiver {
-        for las_point in batch {
-            if !write_if_point_fits(staged, las_point, has_color, &mut create_writer)? {
-                return Ok(false);
-            }
-        }
-    }
-
-    if !staged.has_writer() {
-        staged.insert_writer(create_writer(PointBounds::default())?)?;
-    }
-    Ok(true)
-}
-
-/// Closes `staged` and deletes its temporary file so a later attempt can reuse
-/// the same name.
-fn discard_partial(mut staged: StagedLas) -> anyhow::Result<()> {
-    staged.close_writer()?;
-    drop(staged);
-    Ok(())
-}
-
-fn prepare_staged(output_path: &Path, index: usize) -> anyhow::Result<StagedLas> {
-    let final_path =
-        ensure_parent_dir(las_file_path(output_path, index)).context("Unable to create path: ")?;
-    Ok(StagedLas::new(final_path))
-}
-
-/// Fails if `las_version` cannot store point colors but any cloud declares color,
-/// so the conversion stops before reading any point.
-pub(crate) fn check_color_support(
-    pointclouds: &[PointCloud],
-    las_version: &LasVersion,
-) -> Result<()> {
-    if !las_version.supports_color() && pointclouds.iter().any(PointCloud::has_color) {
-        return Err(Error::ColorUnsupported {
-            version: *las_version,
+        // ponytail: one writer thread encodes every point; parallel encoding plus
+        // positioned writes into the file is the next step if it becomes the bottleneck.
+        // The writer is a plain OS thread, not a rayon task: the pool may have a single
+        // thread, which would deadlock if it blocked on `recv`.
+        let (sender, receiver) = sync_channel(CHANNEL_CAPACITY);
+        let (skipped, fits) = std::thread::scope(|scope| {
+            let writer = scope.spawn(|| write_batches(receiver, &mut file));
+            // Each task owns a clone of `sender`; all are dropped when the iteration
+            // ends (also on error), which lets the writer finish.
+            let skipped = (0..self.pointclouds.len())
+                .into_par_iter()
+                .map_with(sender, |sender, position| {
+                    self.send_points(position, sender)
+                })
+                .try_reduce(|| 0, |a, b| Ok(a + b));
+            let fits = writer
+                .join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("The LAS writer thread panicked")));
+            (skipped, fits)
         });
+        let points_skipped = skipped?;
+        if !fits? {
+            return Ok(None);
+        }
+
+        let published = file.commit()?;
+        Ok(Some(LasOutput {
+            path: self.path.clone(),
+            points_written: published.points,
+            points_skipped,
+            coarse_scale: published.coarse_scale,
+        }))
     }
-    Ok(())
+
+    /// Sends the points of one cloud in batches of [`BATCH_SIZE`], and returns
+    /// how many were skipped.
+    ///
+    /// Stops quietly if the writer hung up: the writer reports why.
+    fn send_points(
+        &self,
+        position: usize,
+        sender: &SyncSender<Vec<las::Point>>,
+    ) -> anyhow::Result<u64> {
+        let mut batch = Vec::with_capacity(BATCH_SIZE);
+        let skipped = self.for_each_point(position, |point| {
+            batch.push(point);
+            if batch.len() == BATCH_SIZE {
+                let full = std::mem::replace(&mut batch, Vec::with_capacity(BATCH_SIZE));
+                if sender.send(full).is_err() {
+                    return ControlFlow::Break(());
+                }
+            }
+            ControlFlow::Continue(())
+        })?;
+        let _ = sender.send(batch);
+        Ok(skipped)
+    }
+
+    fn scan_bounds(&self) -> anyhow::Result<PointBounds> {
+        (0..self.pointclouds.len())
+            .into_par_iter()
+            .map(|position| {
+                let mut bounds = PointBounds::default();
+                self.for_each_point(position, |point| {
+                    bounds.update(&point);
+                    ControlFlow::Continue(())
+                })?;
+                Ok(bounds)
+            })
+            .try_reduce(PointBounds::default, |mut a, b| {
+                a.merge(&b);
+                Ok(a)
+            })
+    }
+
+    /// Calls `on_point` for every valid point of `pointclouds[position]`, until it
+    /// breaks. Returns how many points were skipped because [`convert_point`]
+    /// rejected them.
+    ///
+    /// Opens its own `E57Reader`, so clouds can be read in parallel.
+    fn for_each_point(
+        &self,
+        position: usize,
+        mut on_point: impl FnMut(las::Point) -> ControlFlow<()>,
+    ) -> anyhow::Result<u64> {
+        let mut read = || -> anyhow::Result<u64> {
+            let mut reader = E57Reader::from_file(self.input).context("Failed to open e57 file")?;
+            let points = reader
+                .pointcloud_simple(&self.pointclouds[position])
+                .context("Unable to get point cloud iterator")?;
+
+            let mut skipped = 0;
+            for point in points {
+                match convert_point(point.context("Could not read point")?) {
+                    Some(point) => {
+                        if on_point(point).is_break() {
+                            break;
+                        }
+                    }
+                    None => skipped += 1,
+                }
+            }
+            Ok(skipped)
+        };
+        read().with_context(|| {
+            format!(
+                "Error while converting pointcloud {}",
+                self.index + position
+            )
+        })
+    }
 }
 
-/// Converts a point cloud to a LAS file.
+/// Writes every received point until all senders are dropped, or returns
+/// `Ok(false)` at the first one that does not fit in `file`.
+fn write_batches(receiver: Receiver<Vec<las::Point>>, file: &mut LasFile) -> anyhow::Result<bool> {
+    for point in receiver.into_iter().flatten() {
+        if !file.write(point)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Converts one point cloud of the E57 file `input_path` to
+/// `<output_path>/las/<index>.las`.
 ///
-/// This function takes the points from the point cloud, converts them to LAS points using the
-/// `convert_point` function, and streams them to `<output_path>/las/<index>.las`.
-///
-/// The cloud is decoded once: the LAS offset is the first valid point (rounded to
-/// meters), the scale is 0.001 and the point format has color if the E57 prototype
-/// declares color. If a point lies more than ~2,147 km from that offset, the file
-/// is rewritten in two passes (bounds first, then points) with a coarser scale.
+/// Coordinates are stored with 1 mm precision, or coarser if the points span more
+/// than ~2,147 km; in that case the cloud is decoded more than once. The point
+/// format has color if the E57 prototype declares color.
 ///
 /// The LAS file appears in the output directory only after every point has been
 /// written. A failure removes the partial file.
-///
-/// # Parameters
-/// - `index`: The index of the point cloud, used in the output file name.
-/// - `pointcloud`: A reference to the point cloud to be converted.
-/// - `input_path`: A reference to the input file path (E57 file).
-/// - `output_path`: A reference to the output dir.
-/// - `las_version`: The LAS version used for the output file.
 pub fn convert_pointcloud(
     index: usize,
     pointcloud: &PointCloud,
@@ -295,282 +244,6 @@ pub fn convert_pointcloud(
     output_path: &Path,
     las_version: &LasVersion,
 ) -> anyhow::Result<()> {
-    convert_pointcloud_counted(index, pointcloud, input_path, output_path, las_version)?;
+    LasJob::station(input_path, output_path, index, pointcloud, *las_version)?.run()?;
     Ok(())
-}
-
-/// [`convert_pointcloud`], returning what was written.
-pub(crate) fn convert_pointcloud_counted(
-    index: usize,
-    pointcloud: &PointCloud,
-    input_path: &Path,
-    output_path: &Path,
-    las_version: &LasVersion,
-) -> Result<PointCounts> {
-    check_color_support(std::slice::from_ref(pointcloud), las_version)?;
-
-    let has_color = pointcloud.has_color();
-    let mut staged = prepare_staged(output_path, index)?;
-    let temp_path = staged.temp_path().to_path_buf();
-    let mut create_writer = |bounds| {
-        get_las_writer(
-            pointcloud.guid.clone(),
-            temp_path.clone(),
-            bounds,
-            has_color,
-            las_version,
-        )
-        .context("Unable to create writer: ")
-    };
-
-    let Some(skipped_points) = stream_pointcloud(
-        input_path,
-        pointcloud,
-        &mut staged,
-        has_color,
-        &mut create_writer,
-    )?
-    else {
-        // Drop the partial file before the fallback writes a new one.
-        discard_partial(staged)?;
-        return convert_pointcloud_two_pass(
-            index,
-            pointcloud,
-            input_path,
-            output_path,
-            las_version,
-        );
-    };
-
-    // No valid point: still write an (empty) LAS file.
-    if !staged.has_writer() {
-        staged.insert_writer(create_writer(PointBounds::default())?)?;
-    }
-    Ok(PointCounts {
-        written: staged.commit()?,
-        skipped: skipped_points as u64,
-        coarse_scale: false,
-    })
-}
-
-/// Two-pass fallback of [`convert_pointcloud_counted`]: scans the cloud for its bounds,
-/// then re-reads it to write the points with a transform that fits them.
-fn convert_pointcloud_two_pass(
-    index: usize,
-    pointcloud: &PointCloud,
-    input_path: &Path,
-    output_path: &Path,
-    las_version: &LasVersion,
-) -> Result<PointCounts> {
-    let cloud = scan_pointcloud(input_path, pointcloud)?;
-
-    let mut staged = prepare_staged(output_path, index)?;
-    let temp_path = staged.temp_path().to_path_buf();
-    staged.insert_writer(
-        get_las_writer(
-            pointcloud.guid.clone(),
-            temp_path,
-            cloud.bounds,
-            cloud.has_color,
-            las_version,
-        )
-        .context("Unable to create writer: ")?,
-    )?;
-
-    write_pointcloud(
-        input_path,
-        pointcloud,
-        staged.writer_mut()?,
-        cloud.has_color,
-    )?;
-
-    Ok(PointCounts {
-        written: staged.commit()?,
-        skipped: cloud.skipped_points as u64,
-        coarse_scale: true,
-    })
-}
-
-/// Backfills a default (black) color on points missing one when the LAS point
-/// format includes color, since `las` rejects points whose color presence does
-/// not match the point format.
-fn backfill_color(point: &mut las::Point, has_color: bool) {
-    if has_color && point.color.is_none() {
-        point.color = Some(las::Color::default());
-    }
-}
-
-/// Converts all point clouds of an E57 file to a single merged LAS file.
-///
-/// This function decodes the point clouds of the E57 file at `input_path` once,
-/// in parallel on the current rayon pool, converts the points to LAS points using
-/// the `convert_point` function, and streams them through a bounded queue to a
-/// single writer thread for `<output_path>/las/0.las`. Only a few batches of
-/// points are held in memory. Points of different clouds may be interleaved and
-/// their order may differ between runs. The LAS offset is the first valid point
-/// the writer receives (rounded to meters), the scale is 0.001 and the point
-/// format has color if any E57 prototype declares color. If a point lies more
-/// than ~2,147 km from that offset, the whole file is rewritten in two passes
-/// with a coarser scale (ordered by cloud). The LAS file appears in the output
-/// directory only after every cloud has been written; a failure removes the
-/// partial file.
-///
-/// This function is internal to the crate; use [`crate::convert`] with
-/// [`crate::Options::stations`] unset for the public merged-conversion entry point.
-///
-/// # Parameters
-/// - `input_path`: A reference to the input file path (E57 file).
-/// - `output_path`: A reference to the output dir.
-/// - `las_version`: The LAS version used for the output file.
-pub(crate) fn convert_pointclouds(
-    input_path: &Path,
-    output_path: &Path,
-    las_version: &LasVersion,
-) -> Result<PointCounts> {
-    let e57_reader = E57Reader::from_file(input_path).context("Failed to open e57 file: ")?;
-    let pointclouds = e57_reader.pointclouds();
-    let guid = e57_reader.guid().to_owned();
-    drop(e57_reader);
-
-    let has_color = pointclouds.iter().any(PointCloud::has_color);
-    let mut staged = prepare_staged(output_path, 0)?;
-    let temp_path = staged.temp_path().to_path_buf();
-    let create_writer = move |bounds| {
-        get_las_writer(
-            Some(guid.clone()),
-            temp_path.clone(),
-            bounds,
-            has_color,
-            las_version,
-        )
-        .context("Unable to create writer: ")
-    };
-
-    // ponytail: one writer thread encodes every point; parallel encoding plus
-    // positioned writes into the file is the next step if it becomes the bottleneck.
-    // The writer is a plain OS thread, not a rayon task: the pool may have a single
-    // thread, which would deadlock if it blocked on `recv`.
-    let (sender, receiver) = sync_channel(CHANNEL_CAPACITY);
-    let skipped_points = AtomicU64::new(0);
-    let staged_ref = &mut staged;
-    let (decoded, written) = std::thread::scope(|scope| {
-        let writer =
-            scope.spawn(move || write_batches(receiver, has_color, staged_ref, create_writer));
-        // Each task owns a clone of `sender`; all are dropped when the iteration
-        // ends (also on error), which lets the writer finish. The file stays a
-        // temporary until this function publishes it, so a decoder error does
-        // not leave a LAS file behind.
-        let decoded = pointclouds.par_iter().enumerate().try_for_each_with(
-            sender,
-            |sender, (index, pointcloud)| -> anyhow::Result<()> {
-                let skipped = send_pointcloud(input_path, pointcloud, sender)
-                    .with_context(|| format!("Error while converting pointcloud {index}"))?;
-                skipped_points.fetch_add(skipped, Ordering::Relaxed);
-                Ok(())
-            },
-        );
-        let written = writer
-            .join()
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("The LAS writer thread panicked")));
-        (decoded, written)
-    });
-    decoded?;
-
-    // The writer thread has ended, so the partial file's handle can be released
-    // and the temporary file removed before the fallback writes a new one.
-    if !written.context("Error while writing the merged LAS file")? {
-        discard_partial(staged)?;
-        return convert_pointclouds_two_pass(input_path, output_path, las_version);
-    }
-    Ok(PointCounts {
-        written: staged.commit()?,
-        skipped: skipped_points.load(Ordering::Relaxed),
-        coarse_scale: false,
-    })
-}
-
-/// Two-pass fallback of [`convert_pointclouds`]: scans every cloud in parallel
-/// for the merged bounds, then re-reads them sequentially to write the points
-/// with a transform that fits them.
-fn convert_pointclouds_two_pass(
-    input_path: &Path,
-    output_path: &Path,
-    las_version: &LasVersion,
-) -> Result<PointCounts> {
-    let e57_reader = E57Reader::from_file(input_path).context("Failed to open e57 file: ")?;
-    let pointclouds = e57_reader.pointclouds();
-    let guid = e57_reader.guid().to_owned();
-    drop(e57_reader);
-
-    let clouds = pointclouds
-        .par_iter()
-        .enumerate()
-        .map(|(index, pointcloud)| -> anyhow::Result<CloudStats> {
-            scan_pointcloud(input_path, pointcloud)
-                .with_context(|| format!("Error while converting pointcloud {index}"))
-        })
-        .collect::<anyhow::Result<Vec<CloudStats>>>()
-        .context("Error while converting pointcloud")?;
-
-    let mut bounds = PointBounds::default();
-    for cloud in &clouds {
-        bounds.merge(&cloud.bounds);
-    }
-    let has_color = clouds.iter().any(|cloud| cloud.has_color);
-    let skipped = clouds.iter().map(|cloud| cloud.skipped_points as u64).sum();
-
-    let mut staged = prepare_staged(output_path, 0)?;
-    let temp_path = staged.temp_path().to_path_buf();
-    staged.insert_writer(
-        get_las_writer(Some(guid), temp_path, bounds, has_color, las_version)
-            .context("Unable to create writer: ")?,
-    )?;
-
-    for (index, pointcloud) in pointclouds.iter().enumerate() {
-        write_pointcloud(input_path, pointcloud, staged.writer_mut()?, has_color)
-            .with_context(|| format!("Error while converting pointcloud {index}"))?;
-    }
-
-    Ok(PointCounts {
-        written: staged.commit()?,
-        skipped,
-        coarse_scale: true,
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::backfill_color;
-
-    #[test]
-    fn test_backfill_color_adds_default_when_format_has_color() {
-        let mut point = las::Point::default();
-        assert!(point.color.is_none());
-
-        backfill_color(&mut point, true);
-
-        assert_eq!(point.color, Some(las::Color::default()));
-    }
-
-    #[test]
-    fn test_backfill_color_preserves_existing_color() {
-        let existing = las::Color::new(1, 2, 3);
-        let mut point = las::Point {
-            color: Some(existing),
-            ..Default::default()
-        };
-
-        backfill_color(&mut point, true);
-
-        assert_eq!(point.color, Some(existing));
-    }
-
-    #[test]
-    fn test_backfill_color_noop_when_format_has_no_color() {
-        let mut point = las::Point::default();
-
-        backfill_color(&mut point, false);
-
-        assert!(point.color.is_none());
-    }
 }

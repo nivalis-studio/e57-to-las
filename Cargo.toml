@@ -5,7 +5,6 @@ version = "0.9.0"
 readme = "README.md"
 license = "MIT"
 edition = "2024"
-homepage = "https://github.com/nivalis-studio/e57-to-las"
 repository = "https://github.com/nivalis-studio/e57-to-las"
 keywords = ["e57", "lidar", "pointclouds", "laserscanning", "geospatial"]
 categories = ["science::geo"]

@@ -5,18 +5,16 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use rayon::prelude::*;
 
-use crate::convert_pointcloud::{
-    PointCounts, check_color_support, convert_pointcloud_counted, convert_pointclouds,
-};
+use crate::convert_pointcloud::{LasJob, LasOutput};
 use crate::stations::save_stations;
-use crate::utils::{las_file_path, stations_file_path};
 use crate::{Error, LasVersion, Result};
 
 const E57_FORMAT_NAME: &str = "ASTM E57 3D Imaging Data File";
 
 /// How [`convert`] writes LAS output.
 ///
-/// `threads` is `0` to use one worker per logical CPU. `stations` writes one LAS
+/// `threads` is how many threads decode point clouds, `0` for one per logical CPU;
+/// each LAS file being written uses one more. `stations` writes one LAS
 /// file per point cloud plus `stations.json`; otherwise every cloud is merged
 /// into `las/0.las`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -30,8 +28,8 @@ pub struct Options {
 ///
 /// `files` lists each `las/<index>.las` in point-cloud order. In stations mode it
 /// also lists `stations.json` last. `points_skipped` counts points whose Cartesian
-/// coordinates were invalid. `coarse_scale` is true when a file spans more than
-/// ~2,147 km and was therefore written with a scale coarser than 1 mm.
+/// coordinates were invalid. `coarse_scale` is true when the points of a file are too
+/// far apart (more than ~2,147 km) to be stored at 1 mm, so it has a coarser scale.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Summary {
@@ -75,12 +73,56 @@ pub fn convert(
 ) -> Result<Summary> {
     let input = input.as_ref();
     let output_dir = output_dir.as_ref();
-    let pool = rayon::ThreadPoolBuilder::new()
+    let reader = open_e57(input)?;
+    let pointclouds = reader.pointclouds();
+
+    let jobs = if options.stations {
+        pointclouds
+            .iter()
+            .enumerate()
+            .map(|(index, pointcloud)| {
+                LasJob::station(input, output_dir, index, pointcloud, options.las_version)
+            })
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        vec![LasJob::new(
+            input,
+            output_dir,
+            0,
+            &pointclouds,
+            Some(reader.guid()),
+            options.las_version,
+        )?]
+    };
+
+    let outputs = rayon::ThreadPoolBuilder::new()
         .num_threads(options.threads)
         .build()
-        .map_err(anyhow::Error::from)?;
+        .map_err(anyhow::Error::from)?
+        .install(|| {
+            jobs.into_par_iter()
+                .map(LasJob::run)
+                .collect::<anyhow::Result<Vec<LasOutput>>>()
+        })?;
 
-    pool.install(|| convert_opened(input, output_dir, options))
+    let mut summary = Summary {
+        files: Vec::with_capacity(outputs.len() + 1),
+        points_written: 0,
+        points_skipped: 0,
+        coarse_scale: false,
+    };
+    for output in outputs {
+        summary.files.push(output.path);
+        summary.points_written += output.points_written;
+        summary.points_skipped += output.points_skipped;
+        summary.coarse_scale |= output.coarse_scale;
+    }
+    if options.stations {
+        let stations =
+            save_stations(output_dir, &pointclouds).context("Failed to write stations.json")?;
+        summary.files.push(stations);
+    }
+    Ok(summary)
 }
 
 /// Converts a given e57 file into LAS format and, optionally, as stations.
@@ -88,13 +130,6 @@ pub fn convert(
 /// Same conversion as [`convert`], with the arguments spelled out and nothing
 /// returned on success. Use [`convert`] to get the [`Summary`] and an error
 /// that can be matched.
-///
-/// # Parameters
-/// - `input_path`: The path to the e57 file that needs to be converted.
-/// - `output_path`: The destination (output dir) where the files will be saved.
-/// - `number_of_threads`: The number of threads to be used for parallel processing.
-/// - `as_stations`: Whether to write one LAS file per point cloud (stations) instead of a single merged LAS file.
-/// - `las_version`: Version of LAS format used for output file. Supported: (1, 0) to (1, 4).
 ///
 /// # Example
 /// ```
@@ -126,86 +161,19 @@ pub fn convert_file(
     Ok(())
 }
 
-fn convert_opened(input: &Path, output_dir: &Path, options: &Options) -> Result<Summary> {
-    let e57_reader = open_e57(input)?;
-    if e57_reader.format_name() != E57_FORMAT_NAME {
+fn open_e57(path: &Path) -> Result<e57::E57Reader<BufReader<File>>> {
+    let file = File::open(path).map_err(|source| Error::Open {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let reader = e57::E57Reader::new(BufReader::new(file))
+        .with_context(|| format!("Failed to open {}", path.display()))?;
+    if reader.format_name() != E57_FORMAT_NAME {
         return Err(Error::InvalidFormat {
-            path: input.to_path_buf(),
+            path: path.to_path_buf(),
         });
     }
-
-    let pointclouds = e57_reader.pointclouds();
-    check_color_support(&pointclouds, &options.las_version)?;
-
-    if options.stations {
-        return write_stations(input, output_dir, &pointclouds, &options.las_version);
-    }
-
-    drop(pointclouds);
-    drop(e57_reader);
-    let counts = convert_pointclouds(input, output_dir, &options.las_version)
-        .map_err(|err| err.context("Error during the parallel processing of pointclouds"))?;
-    Ok(Summary {
-        files: vec![las_file_path(output_dir, 0)],
-        points_written: counts.written,
-        points_skipped: counts.skipped,
-        coarse_scale: counts.coarse_scale,
-    })
-}
-
-fn write_stations(
-    input: &Path,
-    output_dir: &Path,
-    pointclouds: &[e57::PointCloud],
-    las_version: &LasVersion,
-) -> Result<Summary> {
-    let counts = pointclouds
-        .par_iter()
-        .enumerate()
-        .map(|(index, pointcloud)| {
-            convert_pointcloud_counted(index, pointcloud, input, output_dir, las_version)
-                .map_err(|err| err.context(format!("Error while converting pointcloud {index}")))
-        })
-        .collect::<Result<Vec<PointCounts>>>()
-        .map_err(|err| err.context("Error during the parallel processing of pointclouds"))?;
-
-    save_stations(output_dir, pointclouds).context("Failed to write stations.json")?;
-
-    Ok(Summary {
-        files: station_files(output_dir, pointclouds.len()),
-        points_written: counts.iter().map(|count| count.written).sum(),
-        points_skipped: counts.iter().map(|count| count.skipped).sum(),
-        coarse_scale: counts.iter().any(|count| count.coarse_scale),
-    })
-}
-
-fn station_files(output_dir: &Path, cloud_count: usize) -> Vec<PathBuf> {
-    let mut files: Vec<PathBuf> = (0..cloud_count)
-        .map(|index| las_file_path(output_dir, index))
-        .collect();
-    files.push(stations_file_path(output_dir));
-    files
-}
-
-fn open_e57(path: &Path) -> Result<e57::E57Reader<BufReader<File>>> {
-    match e57::E57Reader::from_file(path) {
-        Ok(reader) => Ok(reader),
-        Err(err) => Err(open_error(path, err)),
-    }
-}
-
-/// A missing or unreadable path is [`Error::Open`]. A path that opens but is not
-/// valid E57 stays an [`Error::UnexpectedError`] carrying the reader error.
-fn open_error(path: &Path, err: e57::Error) -> Error {
-    match File::open(path) {
-        Err(source) => Error::Open {
-            path: path.to_path_buf(),
-            source,
-        },
-        Ok(_) => Error::UnexpectedError(
-            anyhow::Error::from(err).context(format!("Failed to open {}", path.display())),
-        ),
-    }
+    Ok(reader)
 }
 
 #[cfg(test)]
@@ -260,9 +228,6 @@ mod tests {
     fn test_convert_file_twice_in_same_process() {
         let input_path = bunny_fixture();
 
-        // Write outside the repo and away from the other test's output so the
-        // two conversions in this test only race each other (which is fine —
-        // proving repeated calls work is the point of this test).
         let output_dir =
             std::env::temp_dir().join(format!("e57_to_las_twice_{}", std::process::id()));
         let options = Options {
@@ -437,14 +402,14 @@ mod tests {
 
     #[test]
     fn test_merged_mode_single_thread_does_not_deadlock() {
-        // Several batches per cloud, on a pool with a single thread.
         assert_merged_multiset(&generated_clouds(10_000), 1);
     }
 
     #[test]
     fn test_merged_mode_more_points_than_the_queue_holds() {
-        // 150,000 points: well over CHANNEL_CAPACITY × BATCH_SIZE (65,536).
-        assert_merged_multiset(&generated_clouds(50_000), 2);
+        let queue =
+            crate::convert_pointcloud::CHANNEL_CAPACITY * crate::convert_pointcloud::BATCH_SIZE;
+        assert_merged_multiset(&generated_clouds(queue), 2);
     }
 
     #[test]
@@ -688,6 +653,24 @@ mod tests {
     }
 
     #[test]
+    fn test_fallback_reports_millimeter_scale_when_the_midpoint_offset_fits() {
+        // Too far from the first point, but within ~2,147 km of the midpoint.
+        let clouds = vec![SyntheticCloud {
+            points: vec![(0.0, 1.0, 2.0, None), (3_000_000.0, 1.0, 2.0, None)],
+            translation: None,
+        }];
+        let dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let version = LasVersion::new(1, 4).expect("valid version");
+        let summary =
+            convert_synthetic(dir.path(), &clouds, true, version).expect("conversion failed");
+
+        let (header, points) = read_las(&dir.path().join("las").join("0.las"));
+        assert_eq!(header.transforms().x.scale, 0.001);
+        assert!(!summary.coarse_scale);
+        assert_xyz(&points, &expected_xyz(&clouds[0]));
+    }
+
+    #[test]
     fn test_merged_fallback_on_late_overflow_writes_each_point_once() {
         let clouds = vec![
             SyntheticCloud {
@@ -705,8 +688,9 @@ mod tests {
         ];
         let dir = tempfile::tempdir().expect("Failed to create temp dir");
         let version = LasVersion::new(1, 4).expect("valid version");
-        let summary =
-            convert_synthetic(dir.path(), &clouds, false, version).expect("conversion failed");
+        // A single thread keeps the points in cloud order.
+        let summary = convert_synthetic_with_threads(dir.path(), &clouds, false, version, 1)
+            .expect("conversion failed");
         assert!(summary.coarse_scale);
 
         let (header, points) = read_las(&dir.path().join("las").join("0.las"));

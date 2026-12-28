@@ -30,14 +30,4 @@ pub enum Error {
     UnexpectedError(#[from] anyhow::Error),
 }
 
-impl Error {
-    /// Adds context to an [`Error::UnexpectedError`] and leaves typed errors intact.
-    pub(crate) fn context(self, message: impl std::fmt::Display + Send + Sync + 'static) -> Self {
-        match self {
-            Error::UnexpectedError(err) => Error::UnexpectedError(err.context(message)),
-            other => other,
-        }
-    }
-}
-
 pub type Result<T> = core::result::Result<T, Error>;

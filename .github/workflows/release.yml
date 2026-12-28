@@ -39,5 +39,4 @@ jobs:
           bin: e57-to-las
           tar: unix
           zip: all
-          features: ${{ matrix.features || '' }}
           token: ${{ secrets.GITHUB_TOKEN }}
