@@ -45,6 +45,7 @@ jobs:
       - uses: taiki-e/upload-rust-binary-action@9c415d4c67bf4e6c1b9887d871740f1a1414200d # v1.31.0
         with:
           bin: e57-to-las
+          target: ${{ matrix.target }}
           tar: unix
           zip: all
           token: ${{ secrets.GITHUB_TOKEN }}
