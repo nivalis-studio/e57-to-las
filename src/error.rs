@@ -22,7 +22,8 @@ pub enum Error {
         source: std::io::Error,
     },
 
-    /// The file opened, but it is not an ASTM E57 point cloud.
+    /// The file has a valid E57 structure, but declares another format name. A file
+    /// that cannot be parsed as E57 is an [`Error::UnexpectedError`].
     #[error("{path} is not an ASTM E57 file")]
     InvalidFormat { path: PathBuf },
 

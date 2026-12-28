@@ -29,7 +29,7 @@ pub struct Options {
 /// `files` lists each `las/<index>.las` in point-cloud order. In stations mode it
 /// also lists `stations.json` last. `points_skipped` counts points whose Cartesian
 /// coordinates were invalid. `coarse_scale` is true when the points of a file are too
-/// far apart (more than ~2,147 km) to be stored at 1 mm, so it has a coarser scale.
+/// far apart (more than ~4,295 km) to be stored at 1 mm, so it has a coarser scale.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Summary {
@@ -42,8 +42,9 @@ pub struct Summary {
 /// Converts an E57 file to LAS.
 ///
 /// Reads `input`, checks that the LAS version can store the file's color, and
-/// writes into `output_dir`. Nothing is printed: the skipped-point total and
-/// the coarse-scale flag are on the returned [`Summary`].
+/// writes into `output_dir`. The skipped-point total and the coarse-scale
+/// flag are on the returned [`Summary`]. Nothing is printed, except a warning on
+/// stderr when an E57 GUID is not a UUID and a random one replaces it.
 ///
 /// Each LAS file appears in the output directory only after it has been fully
 /// written. If conversion fails, partial LAS files are removed.
@@ -832,9 +833,9 @@ mod tests {
 
     #[test]
     fn test_failed_conversion_leaves_no_las_file() {
-        // Several packets, so the corrupt page is not in the first one. Merged
-        // mode only sends a batch once BATCH_SIZE points are decoded, so the
-        // failure must come after that or the writer never opens a file.
+        // Several packets, so the corrupt page is not in the first one. A
+        // batch is only sent once BATCH_SIZE points are decoded, so the failure
+        // must come after that or the writer never opens a file.
         let clouds = vec![SyntheticCloud {
             points: (0..12_000)
                 .map(|i| ((i % 1000) as f64 * 0.01, (i / 1000) as f64, -0.5, None))

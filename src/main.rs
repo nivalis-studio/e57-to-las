@@ -52,7 +52,7 @@ fn report(summary: &Summary) {
         );
     }
     if summary.coarse_scale {
-        println!("Coordinates span more than 2147 km: wrote with a scale coarser than 1 mm");
+        println!("Coordinates span more than 4295 km: wrote with a scale coarser than 1 mm");
     }
 }
 

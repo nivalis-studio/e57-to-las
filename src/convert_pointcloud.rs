@@ -110,20 +110,21 @@ impl<'a> LasJob<'a> {
         // thread, which would deadlock if it blocked on `recv`.
         let (sender, receiver) = sync_channel(CHANNEL_CAPACITY);
         let (skipped, fits) = std::thread::scope(|scope| {
-            let writer = scope.spawn(|| write_batches(receiver, &mut file));
-            // Each task owns a clone of `sender`; all are dropped when the iteration
-            // ends (also on error), which lets the writer finish.
-            let skipped = (0..self.pointclouds.len())
-                .into_par_iter()
-                .map_with(sender, |sender, position| {
-                    self.send_points(position, sender)
-                })
-                .try_reduce(|| 0, |a, b| Ok(a + b));
+            let writer = std::thread::Builder::new()
+                .spawn_scoped(scope, || write_batches(receiver, &mut file))
+                .context("Unable to start the LAS writer thread")?;
+            // `sender` moves into the closure, so it is dropped when decoding ends
+            // (also on error), which lets the writer finish.
+            let skipped = self.decode_clouds(
+                move |position| self.send_points(position, &sender),
+                || 0,
+                |a, b| a + b,
+            );
             let fits = writer
                 .join()
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("The LAS writer thread panicked")));
-            (skipped, fits)
-        });
+            anyhow::Ok((skipped, fits))
+        })?;
         let points_skipped = skipped?;
         if !fits? {
             return Ok(None);
@@ -163,20 +164,40 @@ impl<'a> LasJob<'a> {
     }
 
     fn scan_bounds(&self) -> anyhow::Result<PointBounds> {
-        (0..self.pointclouds.len())
-            .into_par_iter()
-            .map(|position| {
+        self.decode_clouds(
+            |position| {
                 let mut bounds = PointBounds::default();
                 self.for_each_point(position, |point| {
                     bounds.update(&point);
                     ControlFlow::Continue(())
                 })?;
                 Ok(bounds)
-            })
-            .try_reduce(PointBounds::default, |mut a, b| {
+            },
+            PointBounds::default,
+            |mut a, b| {
                 a.merge(&b);
-                Ok(a)
-            })
+                a
+            },
+        )
+    }
+
+    /// Runs `decode` on the position of every cloud, in parallel on the current
+    /// rayon pool, and combines the results.
+    fn decode_clouds<T: Send>(
+        &self,
+        decode: impl Fn(usize) -> anyhow::Result<T> + Send + Sync,
+        identity: impl Fn() -> T + Send + Sync,
+        combine: impl Fn(T, T) -> T + Send + Sync,
+    ) -> anyhow::Result<T> {
+        // Outside a pool, rayon would start its global one, which belongs to the
+        // program that calls `convert_pointcloud`.
+        if self.pointclouds.len() == 1 {
+            return decode(0);
+        }
+        (0..self.pointclouds.len())
+            .into_par_iter()
+            .map(decode)
+            .try_reduce(identity, |a, b| Ok(combine(a, b)))
     }
 
     /// Calls `on_point` for every valid point of `pointclouds[position]`, until it
@@ -232,8 +253,9 @@ fn write_batches(receiver: Receiver<Vec<las::Point>>, file: &mut LasFile) -> any
 /// `<output_path>/las/<index>.las`.
 ///
 /// Coordinates are stored with 1 mm precision, or coarser if the points span more
-/// than ~2,147 km; in that case the cloud is decoded more than once. The point
-/// format has color if the E57 prototype declares color.
+/// than ~4,295 km. The cloud is decoded more than once if a point lies more than
+/// ~2,147 km from the first one. The point format has color if the E57 prototype
+/// declares color.
 ///
 /// The LAS file appears in the output directory only after every point has been
 /// written. A failure removes the partial file.
@@ -244,6 +266,8 @@ pub fn convert_pointcloud(
     output_path: &Path,
     las_version: &LasVersion,
 ) -> anyhow::Result<()> {
-    LasJob::station(input_path, output_path, index, pointcloud, *las_version)?.run()?;
+    LasJob::station(input_path, output_path, index, pointcloud, *las_version)?
+        .run()
+        .map_err(Error::from)?;
     Ok(())
 }

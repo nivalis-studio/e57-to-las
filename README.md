@@ -49,7 +49,7 @@ e57-to-las --path scan.e57 --output out/ --stations --las-version 1.2
 
 - Without `--stations`, all point clouds are merged into `<output>/las/0.las`. The point clouds are decoded in parallel, so their points can be interleaved in the file and the order can differ between runs; the set of points is always the same. Use `--threads 1` to keep the points in point cloud order.
 - With `--stations`, each point cloud is written to `<output>/las/<index>.las`, and `<output>/stations.json` maps each index to the `x`/`y`/`z` translation of that scan.
-- Coordinates are stored with 1 mm precision. A coarser precision is only used when the points span more than about 2,147 km.
+- Coordinates are stored with 1 mm precision. A coarser precision is only used when the points span more than about 4,295 km.
 - The tool prints how many points were written, the path of each file it wrote, and, when some points had invalid coordinates, how many were skipped.
 
 ### Library
