@@ -2,6 +2,84 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.9.0](https://github.com/nivalis-studio/e57-to-las/compare/v0.8.0..v0.9.0) - 2026-12-28
+
+### 💥 Breaking Changes
+
+- `convert_file` and `convert_pointcloud` return `anyhow::Result`. The error downcasts to `e57_to_las::Error`; the new `convert` returns that type directly
+- `convert_pointcloud` takes its paths as `&Path` instead of `&String`
+- `Error` is `#[non_exhaustive]` and has new variants
+- `convert_point` and `LasVersion` use the types of `las` 0.11 instead of 0.9
+- Colored scans are rejected for LAS 1.0 and 1.1, which cannot store color
+
+### ⛰️  Features
+
+- Add convert, which returns a Summary and typed errors - ([4f9ba95](https://github.com/nivalis-studio/e57-to-las/commit/4f9ba9522f7ce8c94e77054842a193f465ac4291))
+
+### 🐛 Bug Fixes
+
+- Fail the clap check when cargo tree fails - ([f6f2659](https://github.com/nivalis-studio/e57-to-las/commit/f6f265957a0f50e50d5263a61400441a31e4853b))
+- Keep convert_pointcloud free of side effects for its callers - ([3368a14](https://github.com/nivalis-studio/e57-to-las/commit/3368a14692b0b2f92a17570fd83653872ea02d07))
+- Remove partial LAS files when conversion fails - ([aed10c5](https://github.com/nivalis-studio/e57-to-las/commit/aed10c537194253fc2bc3ae56b8ebf872b0a03d5))
+- Create the output directory before writing stations.json - ([d4deede](https://github.com/nivalis-studio/e57-to-las/commit/d4deede8052fc3230081b4637fce9c40d69b7095))
+- Skip points whose coordinates are NaN or infinite - ([8523021](https://github.com/nivalis-studio/e57-to-las/commit/8523021c508b0db705574735a87999b657ac3b4f))
+- Fail fast when the LAS version cannot store point colors (#26) - ([67ebd43](https://github.com/nivalis-studio/e57-to-las/commit/67ebd43e0b2f801aa3059cad8f049cb8e5262fe2))
+- Print CLI errors as a readable chain instead of a Debug-wrapped enum (#22) - ([d60043a](https://github.com/nivalis-studio/e57-to-las/commit/d60043a27e020b05b73ff4e9caa12296ac63d747))
+- Use a local rayon thread pool so convert_file is reusable (#16) - ([5ff0807](https://github.com/nivalis-studio/e57-to-las/commit/5ff080766c52ddbfd5bf3db44bdebf82e52cb1fe))
+- Per-axis LAS offset to stop silent precision loss on georeferenced data (#19) - ([658d54d](https://github.com/nivalis-studio/e57-to-las/commit/658d54d04ba7289e238d88aa349a2719785a6600))
+- Surface silent GUID fallback and silently dropped invalid points (#18) - ([04a49a4](https://github.com/nivalis-studio/e57-to-las/commit/04a49a4ca0dc94a4bf948064bb543a7495716c2c))
+- Backfill missing point colors to avoid write crash on mixed-color data (#15) - ([389a5b7](https://github.com/nivalis-studio/e57-to-las/commit/389a5b73ece860c11ac5a4704b74155669babc85))
+- Use abs for max min cartesian (#14) - ([66ef9c1](https://github.com/nivalis-studio/e57-to-las/commit/66ef9c1bc6f04e4f159b6799938b73731bdd02a7))
+- Lint - ([d2c68fa](https://github.com/nivalis-studio/e57-to-las/commit/d2c68fae6d503c419fcefa38d0889a8cb59846a8))
+- Invalid ref handling - ([0cb9acf](https://github.com/nivalis-studio/e57-to-las/commit/0cb9acfbf9ca34651fe8f30c6818dfebcacbb373))
+
+### 🚜 Refactor
+
+- Write merged and per-station LAS files through one path - ([e491472](https://github.com/nivalis-studio/e57-to-las/commit/e49147225217458db9bbcde39aa9072dcc1eb40f))
+- Share the point-cloud read loop and the writer fit check - ([bd2ead9](https://github.com/nivalis-studio/e57-to-las/commit/bd2ead9df3d12635695ec205a45fb8d9d815aa30))
+- Unify conversion paths, make merge mode actually parallel (#21) - ([3357acc](https://github.com/nivalis-studio/e57-to-las/commit/3357acc1dcfd3052b6a3117fc6d6b7de60ff7029))
+- Improve code quality based on review feedback - ([e027cbe](https://github.com/nivalis-studio/e57-to-las/commit/e027cbe5f608ea5bbdc7df675748016dc8b49392))
+- Replace unwrap() calls with proper error handling - ([3dc5c83](https://github.com/nivalis-studio/e57-to-las/commit/3dc5c83511bbd1c4563570540111c1cee72959c7))
+- BTreeMap instead of HashMap - ([3a6c699](https://github.com/nivalis-studio/e57-to-las/commit/3a6c69942855eae253ff65d9c53a3a4c049ae71d))
+- Replace indexing with iterators in save_stations - ([baaca24](https://github.com/nivalis-studio/e57-to-las/commit/baaca2495aff83a1c3ae3910acff23d453094245))
+- Replace &String with &Path in convert_pointcloud APIs - ([e35ef62](https://github.com/nivalis-studio/e57-to-las/commit/e35ef6294fa8181f8b40ab7875157abec57db5e4))
+
+### 📚 Documentation
+
+- Document streaming, merged point order, LAS color limits and precision - ([6e7b376](https://github.com/nivalis-studio/e57-to-las/commit/6e7b376daec7f470a0550eb381d6e3ab3de45ac2))
+- Make README usage match the real CLI and API (#24) - ([d7de252](https://github.com/nivalis-studio/e57-to-las/commit/d7de252ec090d502df3438d1722c51d86120c5df))
+- Fix documentation examples in convert_pointcloud - ([a2a1a33](https://github.com/nivalis-studio/e57-to-las/commit/a2a1a3334ad202fe7f67b4321c139360f3e92ef6))
+
+### ⚡ Performance
+
+- Decode clouds in parallel in merged mode (#30) - ([777cb7e](https://github.com/nivalis-studio/e57-to-las/commit/777cb7e1a2becb29eed15808070854e87c616ec9))
+- Convert in a single pass, two passes only for extents over 2147 km (#29) - ([5551aed](https://github.com/nivalis-studio/e57-to-las/commit/5551aed5409140de9f7e388ed66673a39101ceb0))
+- Stream points to the LAS writer instead of buffering whole clouds (#28) - ([aec0aba](https://github.com/nivalis-studio/e57-to-las/commit/aec0abac7913e098c8a0ce2cece62017e242aeee))
+- Optimize scale finding algorithm from O(n) to O(1) - ([d95b1c3](https://github.com/nivalis-studio/e57-to-las/commit/d95b1c3f4f144966d30aa5e3693457936b6382fe))
+- Replace Mutex<bool> with AtomicBool for has_color tracking - ([ec04939](https://github.com/nivalis-studio/e57-to-las/commit/ec04939c04ffc8b78a3d80c1680ff3d7b853d06e))
+
+### 🧪 Testing
+
+- Read back LAS output in merged and stations modes (#25) - ([014a880](https://github.com/nivalis-studio/e57-to-las/commit/014a880b15fd260ec1fffd05cef1abbfbae93ee0))
+- Stop test outputs from dirtying the repo working tree (#17) - ([d8709d8](https://github.com/nivalis-studio/e57-to-las/commit/d8709d8587b96ef6963cee95df7b7cb45b3c55ec))
+- Fail bunny fixture checks with git lfs pull guidance - ([6a3acff](https://github.com/nivalis-studio/e57-to-las/commit/6a3acff85c11d3ee8e7c2f2063dd70708051bd94))
+
+### ⚙️ Miscellaneous Tasks
+
+- Lint the workflows with actionlint and zizmor - ([5408554](https://github.com/nivalis-studio/e57-to-las/commit/54085548ee4349a2e2210d3b09611c57281266ef))
+- Ban calls that panic or take over the global rayon pool - ([e2168d0](https://github.com/nivalis-studio/e57-to-las/commit/e2168d0c659dd4d016ec55ef1b0a7df54f1a0435))
+- Add a mise task that compares the output with another commit - ([3b1d71d](https://github.com/nivalis-studio/e57-to-las/commit/3b1d71d4a9f78d2a21f65cfd981aaa3745bee741))
+- Pin every action by commit SHA - ([3950e6f](https://github.com/nivalis-studio/e57-to-las/commit/3950e6f23e527be2637ce6e8b2be1c6dde17fd7d))
+- Add mise tasks for the checks and run them in CI - ([23a587c](https://github.com/nivalis-studio/e57-to-las/commit/23a587c734fcec33d25d52c9c2b16ae2cb1d9704))
+- Bump las to 0.11 and e57 to 0.11.13 (#27) - ([cf8563e](https://github.com/nivalis-studio/e57-to-las/commit/cf8563e55196c13ef23c8525a17102a1d0ac87f8))
+- Gate on fmt and clippy, cache builds, fetch only the used LFS fixture (#23) - ([1e9f0ac](https://github.com/nivalis-studio/e57-to-las/commit/1e9f0acefeb147fd90f53b0f8be9f5dc699ad3f9))
+- Small cleanups — stale extern crate, needless clone, misnamed helper, doc drift (#20) - ([30766a0](https://github.com/nivalis-studio/e57-to-las/commit/30766a08f6e3a80148d0c48d61dcec19ef179096))
+- Bump direct Rust deps to latest compatible releases - ([3016573](https://github.com/nivalis-studio/e57-to-las/commit/30165733929b8d0e7439af6ddc0c843ab78c8539))
+- Remove bench - ([05b9916](https://github.com/nivalis-studio/e57-to-las/commit/05b99163e3dca8ae6682ee54dd867fc61c289ae4))
+- Format - ([d5f5888](https://github.com/nivalis-studio/e57-to-las/commit/d5f5888d69d8ed746122b912ca376cd42a55b0fa))
+- Bump deps (#6) - ([af7284d](https://github.com/nivalis-studio/e57-to-las/commit/af7284d7dd5c00630e4ae9a934d02a7956ec7e71))
+- Edition 2024 - ([7b578ff](https://github.com/nivalis-studio/e57-to-las/commit/7b578ff86e7ba95cc47aac1b002da38900777124))
+
 ## [0.8.0](https://github.com/nivalis-studio/e57-to-las/compare/v0.7.0..v0.8.0) - 2025-05-06
 
 ### 🐛 Bug Fixes
