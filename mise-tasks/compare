@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+#MISE description="Compare LAS output, time and peak memory with another commit"
+#USAGE arg "<commit>" help="The commit to compare the working tree with"
+"""Exits 1 if a conversion fails or any output file differs."""
+
+import os
+import shutil
+import statistics
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+MODES = {"merged": [], "stations": ["--stations"]}
+RUNS = 10
+WORK = Path("target/compare")
+
+
+def build(source, target):
+	subprocess.run(
+		["cargo", "build", "--release", "--quiet", "--target-dir", target],
+		cwd=source,
+		check=True,
+	)
+	return target / "release/e57-to-las"
+
+
+def build_commit(commit):
+	sha = subprocess.check_output(
+		["git", "rev-parse", "--verify", f"{commit}^{{commit}}"], text=True
+	).strip()
+	source = WORK / sha
+	source.mkdir(parents=True, exist_ok=True)
+	archive = source / "source.tar"
+	files = ["Cargo.toml", "Cargo.lock", "README.md", "src"]
+	subprocess.run(["git", "archive", "-o", archive, sha, *files], check=True)
+	subprocess.run(["tar", "-xf", archive, "-C", source], check=True)
+	return build(source, source.resolve() / "target")
+
+
+def convert(binary, scan, out, args):
+	"""Returns whether it worked, the seconds and the peak memory in MB."""
+	shutil.rmtree(out, ignore_errors=True)
+	start = time.perf_counter()
+	process = subprocess.Popen(
+		[binary, "--path", scan, "--output", out, *args],
+		stdout=subprocess.DEVNULL,
+	)
+	_, status, usage = os.wait4(process.pid, 0)
+	seconds = time.perf_counter() - start
+	process.returncode = os.waitstatus_to_exitcode(status)
+	# macOS reports bytes, Linux kilobytes. On Linux the value is never below
+	# this script's own size, about 10 MB.
+	unit = 1e6 if sys.platform == "darwin" else 1e3
+	return process.returncode == 0, seconds, usage.ru_maxrss / unit
+
+
+def compare_output(binaries, scan, mode, args):
+	outs = {name: WORK / "out" / f"{scan.stem}-{mode}-{name}" for name in binaries}
+	# One thread, because merged points have no fixed order with more.
+	failed = [
+		name
+		for name, binary in binaries.items()
+		if not convert(binary, scan, outs[name], ["--threads", "1", *args])[0]
+	]
+	if failed:
+		result = f"FAILED ({', '.join(failed)})"
+	elif subprocess.run(["diff", "-rq", *outs.values()]).returncode:
+		result = "DIFFERENT"
+	else:
+		result = "identical"
+		for out in outs.values():
+			shutil.rmtree(out)
+	print(f"{scan.name:40} {mode:9} {result}", flush=True)
+	return result == "identical"
+
+
+def benchmark(binaries, scan, mode, args):
+	runs = {name: [] for name in binaries}
+	for _ in range(RUNS):
+		for name, binary in binaries.items():
+			ok, *measured = convert(binary, scan, WORK / "out/benchmark", args)
+			if not ok:
+				print(f"{mode:9} not measured: the {name} conversion failed")
+				return
+			runs[name].append(measured)
+	(old_s, old_mb), (new_s, new_mb) = (
+		map(statistics.median, zip(*runs[name])) for name in binaries
+	)
+	print(
+		f"{mode:9} {old_s * 1e3:.0f} -> {new_s * 1e3:.0f} ms"
+		f" ({new_s / old_s - 1:+.0%}), {old_mb:.0f} -> {new_mb:.0f} MB",
+		flush=True,
+	)
+
+
+def main():
+	if len(sys.argv) != 2:
+		sys.exit("usage: mise run compare <commit>")
+	binaries = {
+		"old": build_commit(sys.argv[1]),
+		"new": build(".", Path("target").resolve()),
+	}
+	scans = sorted(Path("examples").glob("*.e57"), key=lambda p: p.stat().st_size)
+	# Not all(): every comparison has to run.
+	same = [
+		compare_output(binaries, scan, mode, args)
+		for scan in scans
+		for mode, args in MODES.items()
+	]
+	print(f"\n{scans[-1].name}, median of {RUNS} runs, old -> new:")
+	for mode, args in MODES.items():
+		benchmark(binaries, scans[-1], mode, args)
+	shutil.rmtree(WORK / "out/benchmark", ignore_errors=True)
+	if not all(same):
+		sys.exit(f"\nThe output is not the same. The files are in {WORK / 'out'}.")
+
+
+main()
